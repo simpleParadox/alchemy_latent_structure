@@ -128,3 +128,8 @@ dm_alchemy/types/__pycache__/helpers.cpython-310.pyc
 dm_alchemy/types/__pycache__/stones_and_potions.cpython-310.pyc
 
 scratch/
+
+
+src/data/chemistry_pickles/
+slurm/
+.gitattributes

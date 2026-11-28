@@ -470,24 +470,41 @@ def generate_half_edge_held_out_data(
     graph: Dict,
     episode_id: str = "0",
     seed: int = 0,
-    stage: str = "D1",
+    stage: str = "",
     pairing_index: int = 0,
-    held_out_colors: Optional[Tuple[str, str]] = None
+    held_out_colors: Optional[Tuple[str, ...]] = None
 ) -> Dict[str, Any]:
     """
-    Withhold a pair of potion colors that do NOT form a complementary pair.
-    Deterministically selects held-out colors for each episode.
-
-    In stage 'D1': transitions are split standardly into support (4 colors) and query (2 held-out colors).
-    In stage 'D2': the transition actions for the 2 held-out colors are swapped (c1 <-> c2),
-                  simulating the swapped axis/direction configuration for this chemistry.
+    True Half-Edge Data Generator:
+    Withholds half of each complementary potion pair across all 3 axes.
+    The 6 potions are partitioned into 3 pairs: (p0_a, p0_b), (p1_a, p1_b), (p2_a, p2_b).
+    For each pair, one color is assigned to support (1 direction per axis, 12 transitions),
+    and the complementary color is assigned to query (reverse direction per axis, 12 transitions).
+    
+    The support vs query direction for each pair is deterministically chosen per episode 
+    via hashing of (seed, episode_id), ensuring 50/50 balance across episodes.
     """
-    if held_out_colors is None:
-        c1, c2 = get_held_out_colors_for_episode(episode_id, seed, pairing_index)
+    color_pairs = get_color_pairs(pairing_index)
+    
+    if held_out_colors is not None:
+        query_colors_set = set(held_out_colors)
+        all_colors = {c for pair in color_pairs for c in pair}
+        support_colors_set = all_colors - query_colors_set
     else:
-        c1, c2 = tuple(held_out_colors)
+        key = f"{seed}_{episode_id}".encode('utf-8')
+        hash_int = int(hashlib.md5(key).hexdigest(), 16)
+        
+        support_colors_set = set()
+        query_colors_set = set()
+        for k, (ca, cb) in enumerate(color_pairs):
+            bit = (hash_int >> k) & 1
+            if bit == 0:
+                support_colors_set.add(ca)
+                query_colors_set.add(cb)
+            else:
+                support_colors_set.add(cb)
+                query_colors_set.add(ca)
 
-    held_out_colors_set = {c1, c2}
     support_transitions, query_transitions = [], []
 
     for node_id, node_data in graph.items():
@@ -499,28 +516,19 @@ def generate_half_edge_held_out_data(
             if next_node_id not in graph:
                 continue
 
-            # In D2, swap the potion label mapping between c1 and c2
-            if stage.upper() == "D2":
-                if potion == c1:
-                    effective_potion = c2
-                elif potion == c2:
-                    effective_potion = c1
-                else:
-                    effective_potion = potion
-            else:
-                effective_potion = potion
-
             start_desc = get_stone_description(graph[node_id])
             end_desc = get_stone_description(graph[next_node_id])
-            sample_str = f"{start_desc} {effective_potion} -> {end_desc}"
+            sample_str = f"{start_desc} {potion} -> {end_desc}"
             sample_info = {
                 "start_node": node_id,
                 "end_node": next_node_id,
-                "potions": [effective_potion],
+                "potions": [potion],
                 "original_potion": potion
             }
-            (query_transitions if effective_potion in held_out_colors_set
-             else support_transitions).append((sample_str, sample_info))
+            if potion in support_colors_set:
+                support_transitions.append((sample_str, sample_info))
+            elif potion in query_colors_set:
+                query_transitions.append((sample_str, sample_info))
 
     # Assert every held-out query has its inverse edge present in support
     support_edge_set = {(info["start_node"], info["end_node"]) for _, info in support_transitions}
@@ -534,17 +542,24 @@ def generate_half_edge_held_out_data(
         f"(graph not complete?): {missing_inverses[:5]}"
     )
 
+    support_samples = [s for s, _ in support_transitions]
+    query_samples = [q for q, _ in query_transitions]
+    overlap = set(support_samples).intersection(set(query_samples))
+    assert not overlap, f"Found {len(overlap)} overlapping samples between support and query!"
+
     random.shuffle(support_transitions)
     random.shuffle(query_transitions)
     return {
-        "support": [s for s, _ in support_transitions],
-        "query":   [s for s, _ in query_transitions],
+        "support": support_samples,
+        "query":   query_samples,
         "support_num_generated": len(support_transitions),
         "query_num_generated": len(query_transitions),
         "support_samples_info": [i for _, i in support_transitions],
         "query_samples_info":   [i for _, i in query_transitions],
-        "held_out_colors": sorted([c1, c2]),
+        "support_colors": sorted(list(support_colors_set)),
+        "held_out_colors": sorted(list(query_colors_set)),
         "stage": stage,
+        "pairing_index": pairing_index,
         "episode_id": episode_id
     }
 
@@ -914,9 +929,8 @@ def main():
     parser.add_argument("--half_edge_held_out_exp", action="store_true", default=False,
                         help="Generate data for the per-chemistry half-edge held-out experiment: "
                              "deterministically selects a non-complementary pair of potion colors per chemistry.")
-    parser.add_argument("--half_edge_dataset_stage", type=str, default="D1", choices=["D1", "D2", "d1", "d2"],
-                        help="Dataset stage for half-edge held-out experiment: 'D1' (baseline held-out half-edge) "
-                             "or 'D2' (swaps potion directions for held-out colors per chemistry). Default is 'D1'.")
+    parser.add_argument("--half_edge_dataset_stage", type=str, default="", choices=["", "D1", "D2", "d1", "d2"],
+                        help="Optional stage tag for half-edge dataset: 'D1', 'D2', or empty default.")
 
     parser.add_argument("--max_queries_per_start_node", type=int, default=10000,
                         help="Maximum number of query samples to generate per start node. Default is 6.")
@@ -1197,8 +1211,8 @@ def main():
             ext_train = os.path.splitext(train_output_file)[1]
             
             if args.half_edge_held_out_exp:
-                stage_tag = args.half_edge_dataset_stage.upper()
-                train_output_file = f"{base_train}_half_edge_held_out_{stage_tag}_exp_seed_{seed}{ext_train}"
+                stage_tag = f"_{args.half_edge_dataset_stage.upper()}" if args.half_edge_dataset_stage else ""
+                train_output_file = f"{base_train}_half_edge_held_out{stage_tag}_exp_seed_{seed}{ext_train}"
             elif args.held_out_color_exp:
                 train_output_file = f"{base_train}_single_held_out_color_{args.num_held_out_edges}_edges_exp_seed_{seed}{ext_train}"
             else:
@@ -1210,8 +1224,8 @@ def main():
             base_val = os.path.splitext(val_output_file)[0]
             ext_val = os.path.splitext(val_output_file)[1]
             if args.half_edge_held_out_exp:
-                stage_tag = args.half_edge_dataset_stage.upper()
-                val_output_file = f"{base_val}_half_edge_held_out_{stage_tag}_exp_seed_{seed}{ext_val}"
+                stage_tag = f"_{args.half_edge_dataset_stage.upper()}" if args.half_edge_dataset_stage else ""
+                val_output_file = f"{base_val}_half_edge_held_out{stage_tag}_exp_seed_{seed}{ext_val}"
             elif args.held_out_color_exp:
                 val_output_file = f"{base_val}_single_held_out_color_{args.num_held_out_edges}_edges_exp_seed_{seed}{ext_val}"
             else:

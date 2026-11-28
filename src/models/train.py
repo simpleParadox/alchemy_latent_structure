@@ -364,6 +364,11 @@ def build_parser():
                         help="Whether to save model checkpoints during training. Default is True.")
     parser.add_argument("--predictions_dir_name", type=str, default="predictions",
                         help="Subfolder under save_dir where predictions will be stored. Default is 'predictions'.")
+    parser.add_argument("--predictions_fallback_subdir", type=str, default="",
+                        help="If set and the predictions folder already holds epoch files from an earlier run, "
+                             "write predictions to <predictions_dir_name>/<this subdir>/ instead of overwriting. "
+                             "Stops with an error if that subfolder is also occupied. Ignored for resumed runs. "
+                             "Default '' keeps the old behaviour.")
     parser.add_argument("--is_held_out_color_exp", type=str, default="False", choices=["True", "False"],
                         help="Whether the dataset is a held-out color experiment. Default is True.")
     parser.add_argument("--prediction_type", type=str, default="default", choices=["default", "feature", "autoregressive"],
@@ -1137,13 +1142,6 @@ def validate_epoch(model, dataloader, criterion, accelerator, epoch_num, pad_tok
             # Clean up batch tensors
             # del encoder_input_ids, loss
     
-    # Save predictions and targets if requested and on main process
-    if store_predictions and (accelerator.is_local_main_process or not getattr(args, "multi_gpu_validation", False)) and args.store_predictions:
-        _save_validation_predictions(
-            all_predictions, all_targets, all_encoder_inputs,
-            args, epoch_num, pad_token_id
-        )
-    
     avg_epoch_loss = total_loss / len(dataloader)
     avg_epoch_accuracy = total_correct_preds / total_considered_items if total_considered_items > 0 else 0.0
     
@@ -1314,6 +1312,15 @@ def validate_epoch(model, dataloader, criterion, accelerator, epoch_num, pad_tok
                 import traceback
                 traceback.print_exc()
 
+    # Save predictions and targets if requested and on main process.
+    # Done after the online stage metrics so they can be stored in the same .npz file.
+    if store_predictions and (accelerator.is_local_main_process or not getattr(args, "multi_gpu_validation", False)) and args.store_predictions:
+        stage_metrics = {k: val_metrics[k] for k in ("P_A", "P_B_given_A", "P_C_given_AB") if k in val_metrics}
+        _save_validation_predictions(
+            all_predictions, all_targets, all_encoder_inputs,
+            args, epoch_num, pad_token_id, stage_metrics=stage_metrics
+        )
+
     if store_predictions and (accelerator.is_local_main_process or not getattr(args, "multi_gpu_validation", False)):
         val_metrics["predictions"] = np.concatenate([p.numpy() for p in all_predictions], axis=0).tolist() if all_predictions else []
 
@@ -1321,12 +1328,49 @@ def validate_epoch(model, dataloader, criterion, accelerator, epoch_num, pad_tok
         return avg_epoch_loss, FloatDict(avg_epoch_accuracy, val_metrics), all_accs
     return avg_epoch_loss, FloatDict(avg_epoch_accuracy, val_metrics)
 
-def _save_validation_predictions(all_predictions, all_targets, all_encoder_inputs, args, epoch_num, pad_token_id):
-    """Helper function to save predictions to disk."""
+def _resolve_predictions_dir(args):
+    """
+    Resolve (once per run) the folder predictions are written to.
+
+    If --predictions_fallback_subdir is set and the default predictions folder already
+    holds epoch files from an earlier run, write into <predictions>/<fallback_subdir>/
+    instead, so existing predictions are never overwritten. If the fallback folder is
+    also occupied, stop rather than overwrite. Resumed runs keep the default folder,
+    since they are expected to continue writing into it.
+    """
+    cached = getattr(args, "_resolved_predictions_dir", None)
+    if cached is not None:
+        return cached
+
     predictions_dirname = getattr(args, "predictions_dir_name", "predictions")
     predictions_dir = os.path.join(args.save_dir, predictions_dirname)
-    if not os.path.exists(predictions_dir):
-        os.makedirs(predictions_dir)
+    fallback_subdir = getattr(args, "predictions_fallback_subdir", "") or ""
+    is_resume = str(getattr(args, "resume_from_checkpoint", False)).lower() == "true"
+
+    def _has_epoch_files(d):
+        return os.path.isdir(d) and bool(glob.glob(os.path.join(d, "predictions_*_epoch_*.npz")))
+
+    if fallback_subdir and not is_resume and _has_epoch_files(predictions_dir):
+        fallback_dir = os.path.join(predictions_dir, fallback_subdir)
+        if _has_epoch_files(fallback_dir):
+            raise RuntimeError(
+                f"Refusing to overwrite predictions: both {predictions_dir} and {fallback_dir} "
+                f"already contain epoch files."
+            )
+        print(f"Existing predictions found in {predictions_dir}; writing to {fallback_dir} instead.")
+        predictions_dir = fallback_dir
+
+    os.makedirs(predictions_dir, exist_ok=True)
+    args._resolved_predictions_dir = predictions_dir
+    if wandb.run is not None:
+        wandb.config.update({"resolved_predictions_dir": predictions_dir}, allow_val_change=True)
+    return predictions_dir
+
+
+def _save_validation_predictions(all_predictions, all_targets, all_encoder_inputs, args, epoch_num, pad_token_id,
+                                 stage_metrics=None):
+    """Helper function to save predictions (and, if available, the stage metrics) to disk."""
+    predictions_dir = _resolve_predictions_dir(args)
     
     epoch_str = f"epoch_{epoch_num:03d}"
     pred_filename = f"predictions_{args.task_type}_{epoch_str}.npz"
@@ -1344,8 +1388,10 @@ def _save_validation_predictions(all_predictions, all_targets, all_encoder_input
     print(f"Shape of predictions array: {predictions_array.shape}")
     print(f"Shape of targets array: {targets_array.shape}")
     
-    # Save using numpy compressed format
-    np.savez_compressed(pred_path, predictions=predictions_array)
+    # Save using numpy compressed format. Stage metrics (P_A, P_B_given_A, P_C_given_AB) are
+    # stored as extra scalar keys; readers that only load ['predictions'] are unaffected.
+    np.savez_compressed(pred_path, predictions=predictions_array,
+                        **{k: np.float64(v) for k, v in (stage_metrics or {}).items()})
     if epoch_str == "epoch_001":
         np.savez_compressed(target_path, targets=targets_array)
         print(f"Saved predictions to: {pred_path}")
