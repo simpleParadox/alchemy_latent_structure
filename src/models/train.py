@@ -80,6 +80,68 @@ def _normalize_freeze_layers(freeze_layers: str | None) -> str:
     return ",".join([x.strip() for x in str(freeze_layers).split(",") if x.strip()])
 
 
+def _chunk_mode(args) -> str | None:
+    """Which chunked-resume mode is active.
+    'frozen': original behaviour (resume from a baseline checkpoint with frozen layers).
+    'fresh':  normal run split into chunks, state kept in --chunk_state_dir.
+    None:     chunking off."""
+    if not getattr(args, "enable_chunked_resume", False):
+        return None
+    if args.resume_from_checkpoint and _normalize_freeze_layers(args.freeze_layers):
+        return "frozen"
+    if getattr(args, "chunk_state_dir", None) and not args.resume_from_checkpoint:
+        return "fresh"
+    return None
+
+
+def _rng_state_path(chunk_state_dir: str, rank: int, epoch: int) -> str:
+    return os.path.join(chunk_state_dir, f"chunk_rng_rank{rank}_epoch_{epoch}.pt")
+
+
+def _save_rng_state(chunk_state_dir: str, rank: int, epoch: int, train_generator, keep_last_n: int) -> None:
+    """Save this process's RNG states (python, numpy, torch, cuda, train dataloader generator) so a resumed chunk
+    continues with the same data order and dropout masks as an uninterrupted run. Called on every rank."""
+    os.makedirs(chunk_state_dir, exist_ok=True)
+    state = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+        "train_generator": train_generator.get_state() if train_generator is not None else None,
+    }
+    path = _rng_state_path(chunk_state_dir, rank, epoch)
+    torch.save(state, path + ".tmp")
+    os.replace(path + ".tmp", path)
+    # Keep the same number of RNG files as chunk checkpoints (this rank's files only).
+    own = []
+    for p in glob.glob(os.path.join(chunk_state_dir, f"chunk_rng_rank{rank}_epoch_*.pt")):
+        m = re.search(r"_epoch_(\d+)\.pt$", p)
+        if m:
+            own.append((int(m.group(1)), p))
+    for _, p in sorted(own)[:-max(1, keep_last_n)]:
+        try:
+            os.remove(p)
+        except OSError as e:
+            print(f"WARNING: Failed to remove old RNG state {p}: {e}")
+
+
+def _load_rng_state(chunk_state_dir: str, rank: int, epoch: int, train_generator) -> bool:
+    path = _rng_state_path(chunk_state_dir, rank, epoch)
+    if not os.path.exists(path):
+        print(f"WARNING: RNG state not found ({path}); resumed run will NOT be bit-identical to an uninterrupted run.")
+        return False
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if state["cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state(state["cuda"])
+    if state["train_generator"] is not None and train_generator is not None:
+        train_generator.set_state(state["train_generator"])
+    print(f"Restored RNG states (rank {rank}) from {path}")
+    return True
+
+
 def _build_resume_subdir_name(resume_checkpoint_epoch: str | int, freeze_layers: str | None) -> str:
     freeze_layers_str = (_normalize_freeze_layers(freeze_layers) or "none")
     freeze_layers_str = freeze_layers_str.replace("/", "_").replace("\\", "_")
@@ -402,6 +464,10 @@ def build_parser():
                         help="Save chunk checkpoint every N epochs.")
     parser.add_argument("--chunk_keep_last_n", type=int, default=5,
                         help="Number of recent chunk checkpoints to keep.")
+    parser.add_argument("--chunk_state_dir", type=str, default=None,
+                        help="Chunked resume for normal (non-frozen) runs: folder for this run's chunk checkpoints, "
+                             "RNG states, wandb run id and predictions folder. Requires --enable_chunked_resume True "
+                             "and --resume_from_checkpoint False. Must be unique per run.")
     parser.add_argument("--auto_stop_val_acc_threshold", type=float, default=0.975,
                         help="Stop auto-chaining when validation accuracy stays >= this threshold for a patience window.")
     parser.add_argument("--auto_stop_val_acc_patience", type=int, default=10,
@@ -1342,6 +1408,17 @@ def _resolve_predictions_dir(args):
     if cached is not None:
         return cached
 
+    # Normal-run chunked resume: later chunks reuse the folder chosen by the first chunk (recorded in chunk_state).
+    chunk_record = (os.path.join(args.chunk_state_dir, "predictions_dir.txt")
+                    if _chunk_mode(args) == "fresh" else None)
+    if chunk_record and os.path.exists(chunk_record):
+        with open(chunk_record) as f:
+            predictions_dir = f.read().strip()
+        os.makedirs(predictions_dir, exist_ok=True)
+        args._resolved_predictions_dir = predictions_dir
+        print(f"Chunked resume: continuing predictions in {predictions_dir}")
+        return predictions_dir
+
     predictions_dirname = getattr(args, "predictions_dir_name", "predictions")
     predictions_dir = os.path.join(args.save_dir, predictions_dirname)
     fallback_subdir = getattr(args, "predictions_fallback_subdir", "") or ""
@@ -1362,6 +1439,10 @@ def _resolve_predictions_dir(args):
 
     os.makedirs(predictions_dir, exist_ok=True)
     args._resolved_predictions_dir = predictions_dir
+    if chunk_record:
+        os.makedirs(os.path.dirname(chunk_record), exist_ok=True)
+        with open(chunk_record, "w") as f:
+            f.write(predictions_dir)
     if wandb.run is not None:
         wandb.config.update({"resolved_predictions_dir": predictions_dir}, allow_val_change=True)
     return predictions_dir
@@ -1610,6 +1691,28 @@ def main():
                 )
 
         print(f"Resuming training from epoch {checkpoint['epoch'] + 1}")
+
+    # Chunked resume for normal (non-frozen) runs: continue from the latest chunk checkpoint in --chunk_state_dir.
+    # Outputs (predictions, wandb run) stay in the original run's locations; nothing goes through the
+    # resume_from_epoch_X__freeze_* subfolder logic, which is only for frozen-layer branches.
+    latest_chunk_epoch_fresh = None
+    if _chunk_mode(args) == "fresh":
+        chunk_state_dir = args.chunk_state_dir
+        if os.path.exists(os.path.join(chunk_state_dir, "autochain_stop.json")):
+            print(f"Run already stopped on convergence ({chunk_state_dir}/autochain_stop.json); nothing to do.")
+            raise SystemExit(0)
+        latest_chunk_ckpt, latest_chunk_epoch_fresh = _find_latest_chunk_checkpoint(chunk_state_dir)
+        if latest_chunk_ckpt is not None:
+            resume_checkpoint_path = latest_chunk_ckpt
+            resuming_from_chunk_checkpoint = True
+            print(f"Chunked resume (normal run): continuing from {latest_chunk_ckpt} (epoch {latest_chunk_epoch_fresh})")
+            # Carry the auto-stop streak across chunk boundaries (saved in run_state.json with each checkpoint).
+            run_state = _read_run_state(chunk_state_dir)
+            if run_state is not None:
+                loaded_val_acc_streak = int(run_state.get("val_acc_ge_threshold_streak", 0) or 0)
+                print(f"Restored auto-stop streak: {loaded_val_acc_streak}")
+        else:
+            print(f"Chunked resume (normal run): no checkpoint in {chunk_state_dir}; starting from epoch 0")
 
     args.is_held_out_color_exp = str(args.is_held_out_color_exp) == 'True' or str(args.is_held_out_color_exp) == 'true'  # Convert to boolean 
     if args.is_held_out_color_exp:  
@@ -1911,6 +2014,8 @@ def main():
                                    sos_token_id=sos_token_id, prediction_type=args.prediction_type,
                                    max_seq_len=args.max_seq_len, truncate=args.use_truncation, padding_side=args.padding_side)
 
+    # Kept as a named object so chunked resume can save/restore its state (same seeding as before).
+    train_generator = torch.Generator().manual_seed(args.seed)
     train_dataloader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
@@ -1918,7 +2023,7 @@ def main():
         collate_fn=custom_collate_train,
         num_workers=args.num_workers,
         worker_init_fn=worker_init_fn, 
-        generator=torch.Generator().manual_seed(args.seed)  # Deteminism.
+        generator=train_generator  # Deteminism.
     )
 
     val_dataloader = None
@@ -2302,13 +2407,18 @@ def main():
             )
 
     training_end_epoch_exclusive = args.epochs
-    if args.enable_chunked_resume and args.resume_from_checkpoint and _normalize_freeze_layers(args.freeze_layers):
+    if _chunk_mode(args) is not None:
         training_end_epoch_exclusive = min(args.epochs, start_epoch + args.chunk_epochs)
         if accelerator.is_local_main_process:
             print(
                 f"Chunked execution enabled: running epochs [{start_epoch}, {training_end_epoch_exclusive}) "
                 f"out of global target {args.epochs}."
             )
+
+    # Normal-run chunked resume: restore every rank's RNG states saved with the checkpoint, last thing before
+    # the loop, so this chunk continues with the same data order / dropout masks as an uninterrupted run.
+    if _chunk_mode(args) == "fresh" and resuming_from_chunk_checkpoint:
+        _load_rng_state(args.chunk_state_dir, accelerator.process_index, latest_chunk_epoch_fresh, train_generator)
 
     val_acc_streak = loaded_val_acc_streak
 
@@ -2416,7 +2526,9 @@ def main():
                                         P_C_given_AB=val_acc["P_C_given_AB"]
                                     )
 
-                if args.enable_chunked_resume and args.resume_from_checkpoint and _normalize_freeze_layers(args.freeze_layers):
+                # Convergence auto-stop: frozen chunked runs (original), normal chunked runs, and plain runs with
+                # --enable_auto_stop True (stops training once val acc stays >= threshold for `patience` epochs).
+                if _chunk_mode(args) is not None or str(getattr(args, "enable_auto_stop", "False")) == "True":
                     if current_val_acc_for_stop >= float(args.auto_stop_val_acc_threshold):
                         val_acc_streak += 1
                     else:
@@ -2425,7 +2537,11 @@ def main():
 
                     if getattr(args, "enable_auto_stop", "True") == "True" and val_acc_streak >= int(args.auto_stop_val_acc_patience):
                         convergence_stop_triggered_local = True
-                        active_chunk_state_dir = os.path.join(args.save_dir, "chunk_state")
+                        # Marker location: chunk_state_dir (normal chunked), <run>/chunk_state (frozen), <run>/ (plain run;
+                        # kept as a record that the run stopped early on convergence).
+                        active_chunk_state_dir = {"fresh": getattr(args, "chunk_state_dir", None),
+                                                  "frozen": os.path.join(args.save_dir, "chunk_state")}.get(
+                                                      _chunk_mode(args), args.save_dir)
                         _write_autochain_stop_marker(
                             chunk_state_dir=active_chunk_state_dir,
                             reason="val_acc_threshold_patience_reached",
@@ -2493,17 +2609,19 @@ def main():
                     print(f"New best validation loss: {best_val_loss:.4f}. Model saved to {model_save_path}")
 
                 # Chunk checkpointing is independent of save_checkpoints and is used for short chained jobs.
-                if args.enable_chunked_resume and args.resume_from_checkpoint and _normalize_freeze_layers(args.freeze_layers):
+                if _chunk_mode(args) is not None:
                     should_save_chunk = (
                         ((epoch + 1) % max(1, args.chunk_checkpoint_every) == 0)
                         or ((epoch + 1) == training_end_epoch_exclusive)
                         or convergence_stop_triggered_local
                     )
                     if should_save_chunk:
-                        active_chunk_state_dir = os.path.join(args.save_dir, "chunk_state")
+                        active_chunk_state_dir = (args.chunk_state_dir if _chunk_mode(args) == "fresh"
+                                                  else os.path.join(args.save_dir, "chunk_state"))
                         os.makedirs(active_chunk_state_dir, exist_ok=True)
                         chunk_ckpt_path = os.path.join(active_chunk_state_dir, f"chunk_checkpoint_epoch_{epoch + 1}.pt")
-                        torch.save(checkpoint, chunk_ckpt_path)
+                        torch.save(checkpoint, chunk_ckpt_path + ".tmp")  # write-then-rename: never a half-written checkpoint
+                        os.replace(chunk_ckpt_path + ".tmp", chunk_ckpt_path)
                         _write_run_state(
                             chunk_state_dir=active_chunk_state_dir,
                             resume_checkpoint_epoch=str(args.resume_checkpoint_epoch),
@@ -2554,17 +2672,19 @@ def main():
                     if (epoch + 1) % 10 == 0:
                         torch.save(checkpoint, model_save_path)
 
-                if args.enable_chunked_resume and args.resume_from_checkpoint and _normalize_freeze_layers(args.freeze_layers):
+                if _chunk_mode(args) is not None:
                     should_save_chunk = (
                         ((epoch + 1) % max(1, args.chunk_checkpoint_every) == 0)
                         or ((epoch + 1) == training_end_epoch_exclusive)
                         or convergence_stop_triggered_local
                     )
                     if should_save_chunk:
-                        active_chunk_state_dir = os.path.join(args.save_dir, "chunk_state")
+                        active_chunk_state_dir = (args.chunk_state_dir if _chunk_mode(args) == "fresh"
+                                                  else os.path.join(args.save_dir, "chunk_state"))
                         os.makedirs(active_chunk_state_dir, exist_ok=True)
                         chunk_ckpt_path = os.path.join(active_chunk_state_dir, f"chunk_checkpoint_epoch_{epoch + 1}.pt")
-                        torch.save(checkpoint, chunk_ckpt_path)
+                        torch.save(checkpoint, chunk_ckpt_path + ".tmp")  # write-then-rename: never a half-written checkpoint
+                        os.replace(chunk_ckpt_path + ".tmp", chunk_ckpt_path)
                         _write_run_state(
                             chunk_state_dir=active_chunk_state_dir,
                             resume_checkpoint_epoch=str(args.resume_checkpoint_epoch),
@@ -2602,6 +2722,17 @@ def main():
             dtype=torch.int32,
         )
         stop_flag = accelerator.reduce(stop_flag, reduction="max")
+
+        # Normal-run chunked resume: every rank saves its RNG states at the same epochs as the chunk checkpoint
+        # (end of epoch = exactly the state the next epoch starts from).
+        if _chunk_mode(args) == "fresh" and (
+            ((epoch + 1) % max(1, args.chunk_checkpoint_every) == 0)
+            or ((epoch + 1) == training_end_epoch_exclusive)
+            or int(stop_flag.item()) > 0
+        ):
+            _save_rng_state(args.chunk_state_dir, accelerator.process_index, epoch + 1, train_generator,
+                            max(1, args.chunk_keep_last_n))
+
         if int(stop_flag.item()) > 0:
             if accelerator.is_local_main_process:
                 print("Stopping current chunk early due to val-accuracy convergence criterion.")
