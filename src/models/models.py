@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import math
 import gc
+import re
 
 class PositionalEncoding(nn.Module):
     """Injects positional information into the input embeddings."""
@@ -393,6 +394,22 @@ class StoneStateDecoderClassifier(nn.Module):
         batch_size = src.size(0)
         query_reward_idx = seq_len - 2
 
+        # Local (query-only) ablation of ONE query-stone feature token. Query = [color, size, roundness, reward, potion]
+        # at the end of the sequence (all sequences have equal length), so the feature sits at seq_len - offset.
+        # The original reward names are kept as aliases; the color/size/roundness variants are controls.
+        # These names normalize onto the three existing query-reward code paths below, with query_reward_idx moved
+        # to the chosen feature's position. Inference only; training never passes an ablation_type.
+        _query_feature_offset = {"color": 5, "size": 4, "roundness": 3, "reward": 2}
+        if ablation_type is not None:
+            _m = re.fullmatch(r"(replace_query_(\w+?)_with_(unk|zero))|(mask_query_(\w+?)_at_attention)", ablation_type)
+            if _m:
+                _feature = _m.group(2) or _m.group(5)
+                if _feature not in _query_feature_offset:
+                    raise ValueError(f"Unknown query feature '{_feature}' in ablation_type '{ablation_type}'.")
+                query_reward_idx = seq_len - _query_feature_offset[_feature]
+                ablation_type = ("mask_query_reward_at_attention" if _m.group(4)
+                                 else f"replace_query_reward_with_{_m.group(3)}")
+
         # STEP 1: Implement ablation BEFORE embedding
         if ablation_type == 'replace_reward_with_unk':
             # print("Replacing reward tokens with <unk>. Must not be used during training.")
@@ -489,7 +506,7 @@ class StoneStateDecoderClassifier(nn.Module):
                         causal_mask[b, :, reward_mask[b]] = True
 
                 elif ablation_type == 'mask_query_reward_at_attention':
-                    query_reward_idx = seq_len - 2
+                    # query_reward_idx was set above (seq_len - 2 for reward, or the chosen control feature's position).
                     # Mask the column so no token can attend to the query's reward
                     causal_mask[:, :, query_reward_idx] = True
 
@@ -510,6 +527,10 @@ class StoneStateDecoderClassifier(nn.Module):
             )
         else:
             # print("Using standard attention with additive causal mask.")
+            if ablation_type in ['mask_reward_at_attention', 'mask_query_reward_at_attention']:
+                # Attention-masking ablations are only implemented in the flash-attention branch above;
+                # fail loudly instead of silently running an un-ablated forward pass.
+                raise NotImplementedError(f"{ablation_type} requires use_flash_attention=True.")
             causal_mask = torch.nn.Transformer.generate_square_subsequent_mask(seq_len).to(src.device)
             decoder_output = self.transformer_encoder(
                 src=src_emb, 

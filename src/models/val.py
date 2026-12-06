@@ -158,9 +158,24 @@ def parse_args():
     parser.add_argument("--wandb_mode", type=str, default="online",
                         choices=["online", "offline"])
 
+    # Local query-feature ablations: the reward versions are the original ones; color/size/roundness are controls
+    # (same three methods applied to a different query-stone feature token; see models.py).
+    _query_feature_ablations = [f"{m}" for f in ("color", "size", "roundness")
+                                for m in (f"replace_query_{f}_with_unk", f"replace_query_{f}_with_zero",
+                                          f"mask_query_{f}_at_attention")]
     parser.add_argument("--ablation_type", type=str, default='nothing',
-                        choices=["replace_reward_with_unk", 'replace_reward_with_zero', 'mask_reward_at_attention', 
-                                 'mask_query_reward_at_attention', 'replace_query_reward_with_zero', 'replace_query_reward_with_unk', 'nothing'])
+                        choices=["replace_reward_with_unk", 'replace_reward_with_zero', 'mask_reward_at_attention',
+                                 'mask_query_reward_at_attention', 'replace_query_reward_with_zero', 'replace_query_reward_with_unk', 'nothing']
+                                + _query_feature_ablations)
+    parser.add_argument("--epoch_start", type=int, default=None,
+                        help="Only evaluate checkpoints with epoch >= this (inclusive). Lets one run be split into short jobs.")
+    parser.add_argument("--epoch_end", type=int, default=None,
+                        help="Only evaluate checkpoints with epoch <= this (inclusive).")
+    parser.add_argument("--output_naming", type=str, default="legacy", choices=["legacy", "prefix"],
+                        help="legacy: <ckpt_dir>/val_predictions_shop_X_qhop_Y[_ablation_<type>] (original layout). "
+                             "prefix: <ckpt_dir>/ablation_<type>__val_predictions_shop_X_qhop_Y (no-ablation: "
+                             "no_ablation__...), so new runs never write into the existing folders. With prefix naming the "
+                             "script refuses to overwrite an existing prediction file for any epoch it would write.")
 
     # ── Train data path (needed to build vocabulary from the training set) ──
     parser.add_argument(
@@ -310,11 +325,20 @@ def main():
     )
     print(f"Found {len(epoch_file_pairs)} checkpoint(s) in {args.checkpoint_dir}")
     print(f"Epoch range: {epoch_file_pairs[0][0]} – {epoch_file_pairs[-1][0]}")
+    # The vocabulary is read from the FIRST checkpoint below, so keep the full list for that and filter afterwards.
+    all_epoch_file_pairs = epoch_file_pairs
+    if args.epoch_start is not None or args.epoch_end is not None:
+        lo = args.epoch_start if args.epoch_start is not None else -1
+        hi = args.epoch_end if args.epoch_end is not None else float("inf")
+        epoch_file_pairs = [(e, p) for e, p in epoch_file_pairs if lo <= e <= hi]
+        print(f"Restricted to epochs [{args.epoch_start}, {args.epoch_end}]: {len(epoch_file_pairs)} checkpoint(s)")
+        if not epoch_file_pairs:
+            raise ValueError("No checkpoints in the requested epoch range.")
 
     # ── Load vocabulary / mappings from the first checkpoint ─────────────
     # We need the vocabulary that the model was trained with so that we can
     # tokenise the validation data identically.
-    first_ckpt = torch.load(epoch_file_pairs[0][1], map_location="cpu", weights_only=False)
+    first_ckpt = torch.load(all_epoch_file_pairs[0][1], map_location="cpu", weights_only=False)
 
     vocab_word2idx = first_ckpt.get("src_vocab_word2idx", None)
     vocab_idx2word = first_ckpt.get("src_vocab_idx2word", None)
@@ -531,14 +555,35 @@ def main():
     ckpt_qhop = ckpt_hop_match.group(2) if ckpt_hop_match else "?"
 
     # Build a save_dir for predictions
-    args.save_dir = os.path.join(
-        args.checkpoint_dir,
-        folder_name,
-    )
-    if args.ablation_type is not None:
-        args.save_dir += f"_ablation_{args.ablation_type}"
+    if args.output_naming == "prefix":
+        prefix = f"ablation_{args.ablation_type}" if args.ablation_type is not None else "no_ablation"
+        args.save_dir = os.path.join(args.checkpoint_dir, f"{prefix}__{folder_name}")
+    else:
+        args.save_dir = os.path.join(
+            args.checkpoint_dir,
+            folder_name,
+        )
+        if args.ablation_type is not None:
+            args.save_dir += f"_ablation_{args.ablation_type}"
     if accelerator.is_local_main_process:
         os.makedirs(args.save_dir, exist_ok=True)
+        if args.output_naming == "prefix":
+            # Never overwrite: refuse if any epoch this run would write already has a prediction file.
+            pred_dir = os.path.join(args.save_dir, getattr(args, "predictions_dir_name", "predictions"))
+            clash = [e for e, _ in epoch_file_pairs
+                     if os.path.exists(os.path.join(pred_dir, f"predictions_{args.task_type}_epoch_{e:03d}.npz"))]
+            if clash:
+                raise RuntimeError(f"Refusing to overwrite: {len(clash)} prediction file(s) already exist in {pred_dir} "
+                                   f"(e.g. epoch {clash[0]}).")
+    print(f"Predictions will be saved under: {args.save_dir}")
+
+    # validate_epoch's online stage metrics branch on args.way. train.py sets it from the data path; val.py never did,
+    # so withheld runs fell back to the composition branch. Set it the same way as train.py.
+    if val_hop_match:
+        s, q = int(val_shop), int(val_qhop)
+        args.shop_length, args.qhop_length = s, q
+        args.way = "composition" if s < q else ("decomposition" if s > q else "equal")
+        print(f"Stage-metric branch (args.way): {args.way}")
 
     # ── W&B init ─────────────────────────────────────────────────────────
     if accelerator.is_local_main_process:
